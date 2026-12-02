@@ -11,7 +11,50 @@ export type PullDiffResult = {
   missingKeys: NodeInfo[];
   /** Connected nodes whose remote translation matches the local one. */
   unchangedNodes: NodeInfo[];
+  /**
+   * Nodes whose stored link (key name, namespace, key id) no longer matches
+   * the key they belong to on the platform. `renamed` tells the two cases
+   * apart: the key was renamed/moved in Tolgee (the user should see it), or
+   * the node merely has no id stored yet (silent backfill). A node can be
+   * listed here AND in any of the three buckets above.
+   */
+  relinks: Relink[];
 };
+
+export type Relink = {
+  node: NodeInfo;
+  keyId: number;
+  key: string;
+  /** `""` for the default namespace, so the value survives the bus's JSON. */
+  ns: string;
+  renamed: boolean;
+};
+
+/** Index of remote keys by their Tolgee id (rows without an id are skipped). */
+function indexRemoteById(remoteKeys: PulledKey[]): Map<number, PulledKey> {
+  const map = new Map<number, PulledKey>();
+  for (const k of remoteKeys) {
+    if (typeof k.keyId === "number") map.set(k.keyId, k);
+  }
+  return map;
+}
+
+/**
+ * The key ids Download must look up separately before diffing: nodes whose
+ * stored id is not among the keys found BY NAME. That is either a key renamed
+ * on the platform (nothing carries the old name any more) or an old name that
+ * was since given to a different key. Without this second fetch the renamed
+ * key is simply not in the payload, because the first fetch filters by name.
+ */
+export function keyIdsToResolve(localNodes: NodeInfo[], remoteKeys: PulledKey[]): number[] {
+  const known = indexRemoteById(remoteKeys);
+  const ids = new Set<number>();
+  for (const node of localNodes) {
+    if (!node.connected || !node.key || typeof node.keyId !== "number") continue;
+    if (!known.has(node.keyId)) ids.add(node.keyId);
+  }
+  return Array.from(ids).sort((a, b) => a - b);
+}
 
 /**
  * Builds a lookup table of `ns|key` -> remote key. We index by namespace +
@@ -66,10 +109,12 @@ export function pullDiff(
   namespacesEnabled = true,
 ): PullDiffResult {
   const remote = indexRemote(remoteKeys);
+  const remoteById = indexRemoteById(remoteKeys);
 
   const changedNodes: PullDiffResult["changedNodes"] = [];
   const missingKeys: NodeInfo[] = [];
   const unchangedNodes: NodeInfo[] = [];
+  const relinks: Relink[] = [];
 
   for (const node of localNodes) {
     if (!node.connected || !node.key) continue;
@@ -80,11 +125,31 @@ export function pullDiff(
     // `missingKeys` and silently skip its update. Mirrors push + the
     // stale-link check (`effectiveNs`).
     const ns = namespacesEnabled ? (node.ns ?? "") : "";
-    const remoteKey = remote.get(nsKeyIndex(ns, node.key));
+    // The stored key id is the key's identity: when it resolves, it wins over
+    // the name, so a key renamed on the platform is followed instead of being
+    // reported as missing. Nodes without an id (older links) and ids that no
+    // longer exist (key deleted) fall back to the name.
+    const remoteKey =
+      (typeof node.keyId === "number" ? remoteById.get(node.keyId) : undefined) ??
+      remote.get(nsKeyIndex(ns, node.key));
 
     if (!remoteKey) {
       missingKeys.push(node);
       continue;
+    }
+
+    if (typeof remoteKey.keyId === "number") {
+      const remoteNs = namespacesEnabled ? (remoteKey.keyNamespace ?? "") : ns;
+      const renamed = remoteKey.keyName !== node.key || remoteNs !== ns;
+      if (renamed || remoteKey.keyId !== node.keyId) {
+        relinks.push({
+          node,
+          keyId: remoteKey.keyId,
+          key: remoteKey.keyName,
+          ns: remoteNs,
+          renamed,
+        });
+      }
     }
 
     const remoteText = remoteKey.translations[language]?.text ?? "";
@@ -139,7 +204,7 @@ export function pullDiff(
     }
   }
 
-  return { changedNodes, missingKeys, unchangedNodes };
+  return { changedNodes, missingKeys, unchangedNodes, relinks };
 }
 
 /**
@@ -169,6 +234,16 @@ export type ApplyUpdate = {
   text: string;
   translation: string;
   isPlural: boolean;
+  /** Present when the node's link must be rewritten too — see `Relink`. */
+  key?: string;
+  ns?: string;
+  keyId?: number;
+};
+
+/** One node's payload for the `set-nodes-data` message. */
+export type LinkUpdate = {
+  id: string;
+  info: { key: string; ns: string; keyId: number };
 };
 
 /**
@@ -190,9 +265,21 @@ export type ApplyUpdate = {
 export function buildApplyUpdates(
   changedNodes: PullDiffResult["changedNodes"],
   language: string,
-): { updates: ApplyUpdate[]; skipped: Array<{ node: NodeInfo; error: Error }> } {
+  relinks: Relink[] = [],
+): {
+  updates: ApplyUpdate[];
+  skipped: Array<{ node: NodeInfo; error: Error }>;
+  /**
+   * Link rewrites for nodes that get NO text write: unchanged ones, missing
+   * ones, and those whose ICU failed to render. A relink is independent of
+   * the text — a renamed key must be followed even when its translation is
+   * identical or cannot be rendered. Sent as a plain plugin-data write.
+   */
+  linkUpdates: LinkUpdate[];
+} {
   const updates: ApplyUpdate[] = [];
   const skipped: Array<{ node: NodeInfo; error: Error }> = [];
+  const relinkById = new Map(relinks.map((r) => [r.node.id, r]));
 
   for (const { node, newText, isPlural } of changedNodes) {
     const { text, error } = formatNodeText(node, newText, language);
@@ -200,10 +287,23 @@ export function buildApplyUpdates(
       skipped.push({ node, error });
       continue;
     }
-    updates.push({ id: node.id, text, translation: newText, isPlural });
+    const relink = relinkById.get(node.id);
+    if (relink) relinkById.delete(node.id);
+    updates.push({
+      id: node.id,
+      text,
+      translation: newText,
+      isPlural,
+      ...(relink ? { key: relink.key, ns: relink.ns, keyId: relink.keyId } : {}),
+    });
   }
 
-  return { updates, skipped };
+  const linkUpdates: LinkUpdate[] = Array.from(relinkById.values()).map((r) => ({
+    id: r.node.id,
+    info: { key: r.key, ns: r.ns, keyId: r.keyId },
+  }));
+
+  return { updates, skipped, linkUpdates };
 }
 
 /** User-facing summary of the nodes a render failure kept out of the write. */

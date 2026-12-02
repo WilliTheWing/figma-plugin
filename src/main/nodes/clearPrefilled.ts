@@ -62,7 +62,7 @@ export async function clearPrefilledKeys(): Promise<number> {
       if (data.prefilledKey !== key) continue;
 
       // Drop both the key and its now-meaningless marker.
-      const { prefilledKey: _drop, ...rest } = data;
+      const { prefilledKey: _drop, keyId: _dropId, ...rest } = data;
       node.setPluginData(TOLGEE_NODE_INFO, JSON.stringify({ ...rest, key: "" }));
       cleared++;
     }

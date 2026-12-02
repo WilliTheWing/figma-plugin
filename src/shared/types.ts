@@ -34,6 +34,17 @@ export interface NodeInfo {
   isPlural: boolean;
   key: string;
   ns: string | undefined;
+  /**
+   * Tolgee's numeric id of the connected key (persisted). The key NAME is what
+   * the user sees and edits, but it is not a stable identity: renaming a key
+   * on the platform keeps its id and changes its name. Download uses this id
+   * to follow such a rename instead of reporting the key as missing.
+   *
+   * Absent on unconnected nodes and on links made before the id was stored
+   * (including data from the published plugin, which ignores this extra
+   * field) — those are matched by name and get the id on their next download.
+   */
+  keyId?: number;
   connected: boolean;
   /**
    * The exact key value the auto-prefill last generated for this node

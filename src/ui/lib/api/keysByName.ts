@@ -1,6 +1,7 @@
 import type { TolgeeClient } from "$ui/lib/api/client";
 
 export type RemoteKeyRow = {
+  keyId?: number;
   keyName: string;
   keyNamespace?: string;
   keyIsPlural?: boolean;

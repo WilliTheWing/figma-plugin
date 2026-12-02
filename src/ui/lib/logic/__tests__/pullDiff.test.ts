@@ -3,6 +3,7 @@ import type { PulledKey } from "$ui/lib/api/pull";
 import {
   buildApplyUpdates,
   formatNodeText,
+  keyIdsToResolve,
   pullDiff,
   skippedRenderMessage,
 } from "$ui/lib/logic/pullDiff";
@@ -17,6 +18,7 @@ function makeNode(overrides: Partial<NodeInfo> = {}): NodeInfo {
     isPlural: overrides.isPlural ?? false,
     key: overrides.key ?? "",
     ns: overrides.ns,
+    keyId: overrides.keyId,
     connected: overrides.connected ?? true,
     visible: overrides.visible,
     paramsValues: overrides.paramsValues,
@@ -26,6 +28,7 @@ function makeNode(overrides: Partial<NodeInfo> = {}): NodeInfo {
 
 function makeRemoteKey(overrides: Partial<PulledKey> = {}): PulledKey {
   return {
+    keyId: overrides.keyId,
     keyName: overrides.keyName ?? "",
     keyNamespace: overrides.keyNamespace,
     isPlural: overrides.isPlural ?? false,
@@ -613,5 +616,205 @@ describe("the plural exclusion in the drift branch", () => {
 
     expect(result.changedNodes).toHaveLength(1);
     expect(result.changedNodes[0]?.newText).toBe("Welcome");
+  });
+});
+
+describe("pullDiff — keys renamed in Tolgee (matched by key id)", () => {
+  const en = (text: string) => ({ en: { text } });
+
+  it("follows a renamed key by id instead of reporting it missing", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "Join" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "new_name", translations: en("Join") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.missingKeys).toHaveLength(0);
+    expect(result.unchangedNodes).toEqual([node]);
+    expect(result.relinks).toEqual([{ node, keyId: 7, key: "new_name", ns: "", renamed: true }]);
+  });
+
+  it("reports a renamed key whose text also changed in both buckets", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "Join" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "new_name", translations: en("Enter") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.changedNodes).toHaveLength(1);
+    expect(result.changedNodes[0]?.newText).toBe("Enter");
+    expect(result.relinks).toHaveLength(1);
+    expect(result.relinks[0]?.renamed).toBe(true);
+  });
+
+  it("treats a move to another namespace as a rename", () => {
+    const node = makeNode({ key: "title", ns: "web", keyId: 7, translation: "Hi" });
+    const remote = [
+      makeRemoteKey({ keyId: 7, keyName: "title", keyNamespace: "app", translations: en("Hi") }),
+    ];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.relinks).toEqual([{ node, keyId: 7, key: "title", ns: "app", renamed: true }]);
+  });
+
+  it("prefers the id over a DIFFERENT key that now carries the old name", () => {
+    // Key 7 was renamed, then a new key 8 was created under the old name.
+    const node = makeNode({ key: "title", keyId: 7, translation: "Old" });
+    const remote = [
+      makeRemoteKey({ keyId: 8, keyName: "title", translations: en("Unrelated") }),
+      makeRemoteKey({ keyId: 7, keyName: "headline", translations: en("Old") }),
+    ];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.changedNodes).toHaveLength(0);
+    expect(result.relinks[0]).toMatchObject({ keyId: 7, key: "headline", renamed: true });
+  });
+
+  it("falls back to the name when the stored id no longer exists", () => {
+    // Key deleted and re-created under the same name → new id, same name.
+    const node = makeNode({ key: "title", keyId: 7, translation: "Hi" });
+    const remote = [makeRemoteKey({ keyId: 9, keyName: "title", translations: en("Hi") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.missingKeys).toHaveLength(0);
+    expect(result.relinks).toEqual([{ node, keyId: 9, key: "title", ns: "", renamed: false }]);
+  });
+
+  it("backfills the id on a name-matched node that has none (silent, not a rename)", () => {
+    const node = makeNode({ key: "title", translation: "Hi" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "title", translations: en("Hi") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.relinks).toEqual([{ node, keyId: 7, key: "title", ns: "", renamed: false }]);
+  });
+
+  it("produces no relink when name, namespace and id already match", () => {
+    const node = makeNode({ key: "title", keyId: 7, translation: "Hi" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "title", translations: en("Hi") })];
+
+    expect(pullDiff([node], remote, "en").relinks).toEqual([]);
+  });
+
+  it("still reports missing when neither id nor name resolves", () => {
+    const node = makeNode({ key: "gone", keyId: 7, translation: "Hi" });
+
+    const result = pullDiff([node], [], "en");
+
+    expect(result.missingKeys).toEqual([node]);
+    expect(result.relinks).toEqual([]);
+  });
+
+  it("relinks a renamed key even when its translation is empty (missing)", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "Hi" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "new_name", translations: en("") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.missingKeys).toEqual([node]);
+    expect(result.relinks[0]).toMatchObject({ key: "new_name", renamed: true });
+  });
+
+  it("ignores the remote namespace when namespaces are disabled", () => {
+    const node = makeNode({ key: "title", ns: "stale", keyId: 7, translation: "Hi" });
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "title", translations: en("Hi") })];
+
+    expect(pullDiff([node], remote, "en", false).relinks).toEqual([]);
+  });
+
+  it("works unchanged against rows without ids (older servers / callers)", () => {
+    const node = makeNode({ key: "title", keyId: 7, translation: "Hi" });
+    const remote = [makeRemoteKey({ keyName: "title", translations: en("Hi") })];
+
+    const result = pullDiff([node], remote, "en");
+
+    expect(result.unchangedNodes).toEqual([node]);
+    expect(result.relinks).toEqual([]);
+  });
+});
+
+describe("keyIdsToResolve", () => {
+  it("returns stored ids the name-based fetch did not return, sorted and unique", () => {
+    const nodes = [
+      makeNode({ id: "a", key: "kept", keyId: 1 }),
+      makeNode({ id: "b", key: "renamed", keyId: 30 }),
+      makeNode({ id: "c", key: "renamed", keyId: 30 }),
+      makeNode({ id: "d", key: "also_renamed", keyId: 4 }),
+      makeNode({ id: "e", key: "no_id_yet" }),
+      makeNode({ id: "f", key: "unconnected", keyId: 99, connected: false }),
+    ];
+    const remote = [makeRemoteKey({ keyId: 1, keyName: "kept" })];
+
+    expect(keyIdsToResolve(nodes, remote)).toEqual([4, 30]);
+  });
+
+  it("includes an id whose old NAME now belongs to another key", () => {
+    const nodes = [makeNode({ key: "title", keyId: 7 })];
+    const remote = [makeRemoteKey({ keyId: 8, keyName: "title" })];
+
+    expect(keyIdsToResolve(nodes, remote)).toEqual([7]);
+  });
+
+  it("is empty when nothing was renamed", () => {
+    const nodes = [makeNode({ key: "title", keyId: 7 }), makeNode({ id: "x", key: "plain" })];
+    const remote = [makeRemoteKey({ keyId: 7, keyName: "title" })];
+
+    expect(keyIdsToResolve(nodes, remote)).toEqual([]);
+  });
+});
+
+describe("buildApplyUpdates — link rewrites", () => {
+  it("attaches the new link to the text update of a changed node", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "Join" });
+    const { updates, linkUpdates } = buildApplyUpdates(
+      [{ node, newText: "Enter", isPlural: false }],
+      "en",
+      [{ node, keyId: 7, key: "new_name", ns: "", renamed: true }],
+    );
+
+    expect(updates).toEqual([
+      {
+        id: node.id,
+        text: "Enter",
+        translation: "Enter",
+        isPlural: false,
+        key: "new_name",
+        ns: "",
+        keyId: 7,
+      },
+    ]);
+    expect(linkUpdates).toEqual([]);
+  });
+
+  it("returns a separate link update for nodes that get no text write", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "Join" });
+    const { updates, linkUpdates } = buildApplyUpdates([], "en", [
+      { node, keyId: 7, key: "new_name", ns: "", renamed: true },
+    ]);
+
+    expect(updates).toEqual([]);
+    expect(linkUpdates).toEqual([{ id: node.id, info: { key: "new_name", ns: "", keyId: 7 } }]);
+  });
+
+  it("still relinks a node whose ICU fails to render", () => {
+    const node = makeNode({ key: "old_name", keyId: 7, translation: "x", characters: "x" });
+    const { updates, skipped, linkUpdates } = buildApplyUpdates(
+      [{ node, newText: "{broken", isPlural: false }],
+      "en",
+      [{ node, keyId: 7, key: "new_name", ns: "", renamed: true }],
+    );
+
+    expect(updates).toEqual([]);
+    expect(skipped).toHaveLength(1);
+    expect(linkUpdates).toHaveLength(1);
+  });
+
+  it("leaves updates free of link fields when there is nothing to relink", () => {
+    const node = makeNode({ key: "title", keyId: 7, translation: "Hi" });
+    const { updates } = buildApplyUpdates([{ node, newText: "Hello", isPlural: false }], "en");
+
+    expect(updates[0]).not.toHaveProperty("key");
+    expect(updates[0]).not.toHaveProperty("keyId");
   });
 });

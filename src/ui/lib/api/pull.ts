@@ -8,6 +8,8 @@ import { MAX_BATCH_CHARS, chunkByLength } from "$ui/lib/api/keysByName";
  * are unrelated to the pull workflow.
  */
 export type PulledKey = {
+  /** Tolgee's stable id of the key; survives a rename on the platform. */
+  keyId?: number;
   keyName: string;
   keyNamespace?: string;
   isPlural: boolean;
@@ -47,11 +49,19 @@ export type FetchAllTranslationsOptions = {
    * don't know the clone's key set in advance and must fetch broadly.
    */
   keyNames?: string[];
+  /**
+   * When given, fetch ONLY the keys with these Tolgee ids (and ignore
+   * `keyNames`). Used by Download to find keys that were renamed on the
+   * platform: the stored name no longer matches anything, the id still does.
+   * An empty array resolves to `[]` without a request.
+   */
+  keyIds?: number[];
 };
 
 const DEFAULT_PAGE_SIZE = 1000;
 
 function toPulledKey(key: {
+  keyId?: number;
   keyName: string;
   keyNamespace?: string;
   keyIsPlural?: boolean;
@@ -62,6 +72,7 @@ function toPulledKey(key: {
     translations[lang] = { text: view?.text ?? "" };
   }
   return {
+    keyId: key.keyId,
     keyName: key.keyName,
     keyNamespace: key.keyNamespace,
     isPlural: Boolean(key.keyIsPlural),
@@ -77,7 +88,7 @@ function toPulledKey(key: {
  */
 async function fetchKeyNameBatch(
   client: TolgeeClient,
-  filterKeyName: string[],
+  filter: { filterKeyName: string[] } | { filterKeyId: number[] },
   languages: string[],
   branch: string | undefined,
   pageSize: number,
@@ -91,7 +102,7 @@ async function fetchKeyNameBatch(
       params: {
         query: {
           languages,
-          filterKeyName,
+          ...filter,
           size: pageSize,
           cursor,
           branch: branch || undefined,
@@ -131,13 +142,43 @@ async function fetchTranslationsByKeyNames(
 
   const results = await Promise.all(
     batches.map(async (filterKeyName) => {
-      const rows = await fetchKeyNameBatch(client, filterKeyName, languages, branch, pageSize, signal);
+      const rows = await fetchKeyNameBatch(
+        client,
+        { filterKeyName },
+        languages,
+        branch,
+        pageSize,
+        signal,
+      );
       // Safe without a lock: JS has no true concurrency, only interleaved
       // microtasks, and this runs right after THIS batch resolves.
       done += filterKeyName.length;
       onProgress?.(done, total);
       return rows;
     }),
+  );
+  return results.flat();
+}
+
+/** Ids per request — keeps the query string far below any URL length limit. */
+const KEY_ID_BATCH_SIZE = 200;
+
+/** Id-filtered counterpart of `fetchTranslationsByKeyNames` — see `keyIds`. */
+async function fetchTranslationsByKeyIds(
+  client: TolgeeClient,
+  keyIds: number[],
+  options: FetchAllTranslationsOptions,
+): Promise<PulledKey[]> {
+  const { languages, branch, pageSize = DEFAULT_PAGE_SIZE, signal } = options;
+  const unique = Array.from(new Set(keyIds));
+  const batches: number[][] = [];
+  for (let i = 0; i < unique.length; i += KEY_ID_BATCH_SIZE) {
+    batches.push(unique.slice(i, i + KEY_ID_BATCH_SIZE));
+  }
+  const results = await Promise.all(
+    batches.map((filterKeyId) =>
+      fetchKeyNameBatch(client, { filterKeyId }, languages, branch, pageSize, signal),
+    ),
   );
   return results.flat();
 }
@@ -155,6 +196,11 @@ export async function fetchAllTranslations(
   client: TolgeeClient,
   options: FetchAllTranslationsOptions,
 ): Promise<PulledKey[]> {
+  if (options.keyIds) {
+    if (options.keyIds.length === 0) return [];
+    return fetchTranslationsByKeyIds(client, options.keyIds, options);
+  }
+
   if (options.keyNames) {
     if (options.keyNames.length === 0) return [];
     return fetchTranslationsByKeyNames(client, options.keyNames, options);

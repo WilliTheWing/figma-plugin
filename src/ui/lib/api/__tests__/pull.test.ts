@@ -19,6 +19,7 @@ function installFetchMock(impl: (...args: unknown[]) => Promise<Response>) {
 /** Build a well-formed translations API response body. */
 function translationsResponse(
   keys: Array<{
+    keyId?: number;
     keyName: string;
     keyNamespace?: string;
     keyIsPlural?: boolean;
@@ -515,5 +516,56 @@ describe("fetchAllTranslations with keyNames", () => {
     await expect(
       fetchAllTranslations(client, { languages: ["en"], keyNames: ["a"] }),
     ).rejects.toBe("invalid_project_api_key");
+  });
+});
+
+describe("fetchAllTranslations with keyIds", () => {
+  it("returns [] and never touches the network when keyIds is an empty array", async () => {
+    const mock = installFetchMock(async () => okResponse(translationsResponse([])));
+
+    const result = await fetchAllTranslations(makeClient(), { languages: ["en"], keyIds: [] });
+
+    expect(result).toEqual([]);
+    expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("sends filterKeyId (deduplicated) and maps keyId into the result", async () => {
+    const mock = installFetchMock(async () =>
+      okResponse(
+        translationsResponse([
+          { keyId: 7, keyName: "new_name", translations: { en: { text: "Join" } } },
+        ]),
+      ),
+    );
+
+    const result = await fetchAllTranslations(makeClient(), {
+      languages: ["en"],
+      keyIds: [7, 7, 12],
+    });
+
+    expect(mock).toHaveBeenCalledTimes(1);
+    const url = calledUrl(mock);
+    expect(queryAll(url, "filterKeyId")).toEqual(["7", "12"]);
+    expect(queryAll(url, "filterKeyName")).toEqual([]);
+    expect(result).toEqual([
+      {
+        keyId: 7,
+        keyName: "new_name",
+        keyNamespace: undefined,
+        isPlural: false,
+        translations: { en: { text: "Join" } },
+      },
+    ]);
+  });
+
+  it("splits a large id list into several requests", async () => {
+    const mock = installFetchMock(async () => okResponse(translationsResponse([])));
+    const keyIds = Array.from({ length: 450 }, (_, i) => i + 1);
+
+    await fetchAllTranslations(makeClient(), { languages: ["en"], keyIds });
+
+    expect(mock).toHaveBeenCalledTimes(3);
+    const sent = [0, 1, 2].flatMap((i) => queryAll(calledUrl(mock, i), "filterKeyId"));
+    expect(sent).toHaveLength(450);
   });
 });

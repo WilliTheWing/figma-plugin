@@ -37,6 +37,8 @@ export type PushContext = {
 export type CanonicalKeyState = {
   translation: string;
   isPlural: boolean;
+  /** Tolgee id of the key — see `NodeInfo.keyId`. */
+  keyId?: number;
 };
 
 /**
@@ -98,6 +100,7 @@ export async function fetchCanonicalAfterPush(
     result.set(resolutionKey(k.keyName, k.keyNamespace, ctx.hasNamespacesEnabled), {
       translation: text,
       isPlural: Boolean(k.keyIsPlural),
+      keyId: k.keyId,
     });
   }
   return result;
@@ -105,7 +108,7 @@ export async function fetchCanonicalAfterPush(
 
 export type ConnectBackUpdate = {
   id: string;
-  info: { connected: boolean; translation: string; isPlural: boolean };
+  info: { connected: boolean; translation: string; isPlural: boolean; keyId?: number };
 };
 
 /**
@@ -143,6 +146,8 @@ export function buildConnectBackUpdates(
           connected: true,
           translation: remote?.translation ?? n.translation ?? n.characters,
           isPlural: remote?.isPlural ?? n.isPlural,
+          // Only when the server told us — an absent id leaves the stored one.
+          ...(remote?.keyId !== undefined ? { keyId: remote.keyId } : {}),
         },
       };
     });

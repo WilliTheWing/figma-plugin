@@ -90,6 +90,7 @@ export function connectInfoFromKey(
     // "" (not undefined) for a no-namespace key — undefined is dropped by the
     // bus's JSON round-trip, leaving the node's old namespace behind.
     ns: r.namespace ?? "",
+    keyId: r.id,
     translation: r.translation ?? node.characters ?? "",
     isPlural,
     pluralParamValue: isPlural

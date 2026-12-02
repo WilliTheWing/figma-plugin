@@ -10,7 +10,13 @@
   import PullSummary from "$ui/lib/components/domain/PullSummary.svelte";
   import { fetchAllTranslations } from "$ui/lib/api/pull";
   import { requestPageConnectedNodes } from "$ui/lib/api/pageNodes";
-  import { pullDiff, buildApplyUpdates, skippedRenderMessage } from "$ui/lib/logic/pullDiff";
+  import {
+    pullDiff,
+    buildApplyUpdates,
+    keyIdsToResolve,
+    skippedRenderMessage,
+    type LinkUpdate,
+  } from "$ui/lib/logic/pullDiff";
   import { namespacedKeyLabel } from "$ui/lib/logic/namespaces";
   import { settleQuery, type QueryOutcome } from "$ui/lib/logic/queryResult";
 
@@ -167,17 +173,62 @@
 
   const translationsOutcome = $derived(translationsQuery.data ?? null);
 
+  // Query 3: keys RENAMED on the platform. Query 2 filters by the key names the
+  // nodes store, so a renamed key is simply absent from its result. Nodes also
+  // store the key's Tolgee id; any stored id query 2 didn't return is looked up
+  // by id here. Empty in the common case (nothing renamed) — then no request.
+  const idsToResolve = $derived(
+    scopeReady && translationsOutcome?.ok
+      ? keyIdsToResolve(scopeNodes, translationsOutcome.value)
+      : [],
+  );
+  const idsCacheKey = $derived(idsToResolve.join(","));
+
+  const renamedKeysQuery = createQuery(() => ({
+    queryKey: ["translations-by-id", language, branch, idsCacheKey],
+    queryFn: ({ signal }): Promise<QueryOutcome<Translations>> =>
+      settleQuery(
+        () => {
+          const client = auth.value.client;
+          if (!client) throw new Error("Not connected to Tolgee.");
+          return fetchAllTranslations(client, {
+            languages: [language],
+            branch: branch || undefined,
+            keyIds: idsToResolve,
+            signal,
+          });
+        },
+        { signal, toMessage: (err) => formatQueryError(err) ?? "Cannot load translations." },
+      ),
+    enabled: Boolean(language) && auth.value.authenticated && idsToResolve.length > 0,
+    staleTime: 30 * 1000,
+  }));
+
+  const renamedKeysOutcome = $derived(
+    idsToResolve.length > 0 ? (renamedKeysQuery.data ?? null) : null,
+  );
+  const renamedLookupPending = $derived(
+    idsToResolve.length > 0 && renamedKeysOutcome === null,
+  );
+  // Fail-safe: when the id lookup fails, diff by name only. Renamed keys then
+  // show up as missing — exactly the behaviour before ids were stored.
+  const remoteKeys = $derived<Translations>(
+    translationsOutcome?.ok
+      ? renamedKeysOutcome?.ok
+        ? [...translationsOutcome.value, ...renamedKeysOutcome.value]
+        : translationsOutcome.value
+      : [],
+  );
+
   // Pure derivation: diff over the SCOPE (selection or page) + remote translations.
   const diff = $derived<Diff | null>(
-    scopeReady && translationsOutcome?.ok
-      ? pullDiff(
-          scopeNodes,
-          translationsOutcome.value,
-          language,
-          auth.value.namespacesEnabled,
-        )
+    scopeReady && translationsOutcome?.ok && !renamedLookupPending
+      ? pullDiff(scopeNodes, remoteKeys, language, auth.value.namespacesEnabled)
       : null,
   );
+
+  // Links to keys that were renamed or moved to another namespace in Tolgee.
+  const renamedLinks = $derived(diff?.relinks.filter((r) => r.renamed) ?? []);
 
   // A load failure from either query, surfaced from `.data` (not the adapter's
   // `.error`). The page-scan error only counts when we actually scan (no
@@ -200,7 +251,9 @@
         ? "error"
         : !language
           ? "error"
-          : (!hasSelection && pageNodesQuery.isPending) || translationsQuery.isPending
+          : (!hasSelection && pageNodesQuery.isPending) ||
+              translationsQuery.isPending ||
+              renamedLookupPending
             ? "loading"
             : "diff",
   );
@@ -234,13 +287,32 @@
     if (language && language !== savedLanguage) {
       send({ type: "set-language", language });
     }
+    if (diff) {
+      sendLinkUpdates(buildApplyUpdates([], language, diff.relinks).linkUpdates);
+    }
     goBack();
+  }
+
+  /**
+   * Persist rewritten links (renamed keys, backfilled key ids) for nodes that
+   * get no text write. A plugin-data-only write, so it goes through the cheap
+   * `set-nodes-data` path instead of `apply-translations`.
+   */
+  function sendLinkUpdates(linkUpdates: LinkUpdate[]): void {
+    if (linkUpdates.length === 0) return;
+    send({
+      type: "set-nodes-data",
+      correlationId: nextCorrelationId(),
+      nodes: linkUpdates,
+    });
+    void qc.invalidateQueries({ queryKey: ["page-connected-nodes"] });
   }
 
   function retry(): void {
     applyError = null;
     void qc.invalidateQueries({ queryKey: ["page-connected-nodes"] });
     void qc.invalidateQueries({ queryKey: ["translations"] });
+    void qc.invalidateQueries({ queryKey: ["translations-by-id"] });
   }
 
   function applyChanges(): void {
@@ -254,16 +326,22 @@
     if (language && language !== savedLanguage) {
       send({ type: "set-language", language });
     }
-    if (d.changedNodes.length === 0) {
-      goBack();
-      return;
-    }
-
     // Nodes whose ICU won't render are held back rather than written: sending
     // them would rewrite the canvas text they already have while recording the
     // remote translation as applied, which makes them look up to date forever
     // (see `buildApplyUpdates`).
-    const { updates, skipped } = buildApplyUpdates(d.changedNodes, language);
+    const { updates, skipped, linkUpdates } = buildApplyUpdates(
+      d.changedNodes,
+      language,
+      d.relinks,
+    );
+    // Links are independent of the text writes below, so they go out first and
+    // regardless of whether any text can be applied.
+    sendLinkUpdates(linkUpdates);
+    if (d.changedNodes.length === 0) {
+      goBack();
+      return;
+    }
     if (updates.length === 0) {
       // Everything failed to render — report that instead of a hollow success.
       applyError = skippedRenderMessage(skipped);
@@ -399,8 +477,40 @@
           {language}
         />
 
+        {#if renamedLinks.length > 0}
+          <div class="space-y-1">
+            <div class="text-[11px] font-semibold text-text-secondary">
+              Renamed in Tolgee ({renamedLinks.length})
+            </div>
+            <ul
+              class="flex flex-col gap-1 max-h-32 overflow-auto rounded border border-border p-1"
+            >
+              {#each renamedLinks.slice(0, VISIBLE_LIMIT) as link (link.node.id)}
+                <li
+                  class="truncate px-1 py-0.5 text-[11px] text-text-secondary"
+                  title={`${formatKeyLabel(link.node.ns, link.node.key)} → ${formatKeyLabel(link.ns, link.key)}`}
+                >
+                  <span class="line-through"
+                    >{formatKeyLabel(link.node.ns, link.node.key)}</span
+                  >
+                  → <span class="text-text">{formatKeyLabel(link.ns, link.key)}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if renamedLinks.length > VISIBLE_LIMIT}
+              <div class="text-[10px] text-text-secondary text-center">
+                + {renamedLinks.length - VISIBLE_LIMIT} more
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if diff.changedNodes.length === 0}
-          <p class="text-xs text-text-secondary">Everything is up to date.</p>
+          <p class="text-xs text-text-secondary">
+            {renamedLinks.length > 0
+              ? "All texts are up to date."
+              : "Everything is up to date."}
+          </p>
         {:else}
           <div class="space-y-1">
             <div class="text-[11px] font-semibold text-text-secondary">
@@ -470,7 +580,9 @@
         Apply ({diff.changedNodes.length})
       </Button>
     {:else if stage === "diff" && diff && diff.changedNodes.length === 0}
-      <Button onclick={confirmLanguageAndExit}>OK</Button>
+      <Button onclick={confirmLanguageAndExit}>
+        {renamedLinks.length > 0 ? `Update keys (${renamedLinks.length})` : "OK"}
+      </Button>
     {:else}
       <Button disabled>Apply</Button>
     {/if}

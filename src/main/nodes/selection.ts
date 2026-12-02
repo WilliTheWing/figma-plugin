@@ -205,6 +205,7 @@ export type ApplyTranslationUpdate = {
   paramsValues?: Record<string, string>;
   key?: string;
   ns?: string;
+  keyId?: number;
   connected?: boolean;
 };
 
@@ -250,6 +251,7 @@ export const applyTranslations = async (
       }
       if (update.key !== undefined) partial.key = update.key;
       if (update.ns !== undefined) partial.ns = update.ns;
+      if (update.keyId !== undefined) partial.keyId = update.keyId;
       if (update.connected !== undefined) partial.connected = update.connected;
       nodes.push(setNodeInfo(node, partial));
     } catch (err) {

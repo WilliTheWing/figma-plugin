@@ -138,3 +138,58 @@ describe("getNodeInfo — defensive read", () => {
     expect(info.ns).toBeUndefined();
   });
 });
+
+describe("getNodeInfo / setNodeInfo — keyId (stable Tolgee key identity)", () => {
+  it("persists keyId and reads it back", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", keyId: 42, connected: true });
+    expect(getNodeInfo(node).keyId).toBe(42);
+  });
+
+  it("keeps keyId across writes that do not touch the key", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", ns: "", keyId: 42, connected: true });
+    setNodeInfo(node, { translation: "Hello", isPlural: false });
+    // Re-sending the SAME key/ns (as the push connect-back does) is no change.
+    setNodeInfo(node, { key: "greeting", ns: "" });
+    expect(getNodeInfo(node).keyId).toBe(42);
+  });
+
+  it("drops keyId when the key is edited without naming a new id", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", keyId: 42, connected: true });
+    setNodeInfo(node, { key: "farewell" });
+    expect(getNodeInfo(node).keyId).toBeUndefined();
+    expect(JSON.parse(node.getPluginData(TOLGEE_NODE_INFO))).not.toHaveProperty("keyId");
+  });
+
+  it("drops keyId when only the namespace changes", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", ns: "web", keyId: 42, connected: true });
+    setNodeInfo(node, { ns: "app" });
+    expect(getNodeInfo(node).keyId).toBeUndefined();
+  });
+
+  it("drops keyId on disconnect", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", keyId: 42, connected: true });
+    setNodeInfo(node, { key: "", ns: "", connected: false });
+    expect(getNodeInfo(node).keyId).toBeUndefined();
+  });
+
+  it("takes the new id when key and keyId change together (rename followed)", () => {
+    const node = makeTextNode();
+    setNodeInfo(node, { key: "greeting", keyId: 42, connected: true });
+    setNodeInfo(node, { key: "welcome", ns: "", keyId: 42 });
+    setNodeInfo(node, { key: "other", keyId: 7 });
+    const info = getNodeInfo(node);
+    expect(info.key).toBe("other");
+    expect(info.keyId).toBe(7);
+  });
+
+  it("ignores a non-numeric keyId in stored data", () => {
+    const node = makeTextNode();
+    node.setPluginData(TOLGEE_NODE_INFO, JSON.stringify({ key: "greeting", keyId: "42" }));
+    expect(getNodeInfo(node).keyId).toBeUndefined();
+  });
+});

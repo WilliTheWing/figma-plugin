@@ -51,6 +51,7 @@ export const getNodeInfo = (node: TextNode, characters?: string): NodeInfo => {
     visible: node.visible,
     key: pluginData.key ?? "",
     ns: pluginData.ns,
+    keyId: typeof pluginData.keyId === "number" ? pluginData.keyId : undefined,
     translation: pluginData.translation ?? "",
     isPlural: Boolean(pluginData.isPlural),
     pluralParamValue: pluginData.pluralParamValue,
@@ -68,9 +69,21 @@ export const getNodeInfo = (node: TextNode, characters?: string): NodeInfo => {
 export const setNodeInfo = (node: TextNode, partial: Partial<NodeInfo>): NodeInfo => {
   const current = readPersisted(node);
 
+  // The stored key id belongs to ONE (namespace, key) pair. Any write that
+  // points the node at a different key without naming the new id (a manual key
+  // edit, a disconnect, a key regenerated from the format) must drop it —
+  // a stale id would make the next download "follow the rename" back to the
+  // key the user just moved away from.
+  const keyChanged =
+    (partial.key !== undefined && partial.key !== (current.key ?? "")) ||
+    ("ns" in partial && (partial.ns ?? "") !== (current.ns ?? ""));
+  const currentKeyId = typeof current.keyId === "number" ? current.keyId : undefined;
+
   const merged: PersistedNodeInfo = {
     key: partial.key ?? current.key ?? "",
     ns: "ns" in partial ? partial.ns : current.ns,
+    keyId:
+      typeof partial.keyId === "number" ? partial.keyId : keyChanged ? undefined : currentKeyId,
     translation: partial.translation ?? current.translation ?? "",
     isPlural: Boolean(partial.isPlural ?? current.isPlural),
     pluralParamValue:

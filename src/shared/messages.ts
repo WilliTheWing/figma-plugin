@@ -258,6 +258,8 @@ export type UiToMain =
             re-render the node (used by StringDetails save). */
         key?: string;
         ns?: string;
+        /** Tolgee id of `key` — see `NodeInfo.keyId`. */
+        keyId?: number;
         connected?: boolean;
       }>;
     }
